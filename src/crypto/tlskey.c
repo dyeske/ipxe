@@ -206,9 +206,10 @@ int tlskey_start ( struct tls_key_schedule *tlskey,
 		goto err_secretsize;
 	}
 	total = ( secretsize +	/* secret */
-		  ctxsize +	/* transcript.ctx */
 		  digestsize +	/* transcript.running */
-		  digestsize	/* transcript.finishing */ );
+		  ctxsize +	/* transcript.ctx */
+		  digestsize +	/* transcript.finishing */
+		  ctxsize	/* transcript.finishing (saved context) */ );
 
 	/* Allocate dynamic storage */
 	dynamic = zalloc ( total );
@@ -227,9 +228,10 @@ int tlskey_start ( struct tls_key_schedule *tlskey,
 	/* Assign dynamic storage */
 	tlskey->dynamic = dynamic;
 	tlskey->secret = dynamic;		dynamic += secretsize;
-	tlskey->transcript.ctx = dynamic;	dynamic += ctxsize;
 	tlskey->transcript.running = dynamic;	dynamic += digestsize;
+	tlskey->transcript.ctx = dynamic;	dynamic += ctxsize;
 	tlskey->transcript.finishing = dynamic;	dynamic += digestsize;
+	/* space for saved context */		dynamic += ctxsize;
 	assert ( dynamic == ( tlskey->dynamic + total ) );
 
 	/* Initialise transcript digest */
@@ -439,10 +441,10 @@ void tlskey_digest ( struct tls_key_schedule *tlskey, const void *data,
 	flags = tlskey_handshake ( tlskey, data, len );
 	transcript->flags |= flags;
 
-	/* Update the finishing digest value, if applicable */
+	/* Update the finishing digest, if applicable */
 	if ( ! ( ( transcript->flags ^ flags ) & TLSKEY_TSF_FINISHED ) ) {
 		memcpy ( transcript->finishing, transcript->running,
-			 digestsize );
+			 ( digestsize + ctxsize ) );
 	}
 
 	/* Clear temporary secrets */
@@ -471,6 +473,22 @@ void tlskey_message ( struct tls_key_schedule *tlskey ) {
 	digest_update ( digest, transcript->ctx, transcript->running,
 			digestsize );
 	tlskey_digest ( tlskey, NULL, 0 );
+}
+
+/**
+ * Rewind running transcript digest to the most recent Finished
+ *
+ * @v tlskey		Key schedule
+ */
+void tlskey_rewind ( struct tls_key_schedule *tlskey ) {
+	struct tls_transcript *transcript = &tlskey->transcript;
+	struct digest_algorithm *digest = tlskey->digest;
+	size_t digestsize = digest->digestsize;
+	size_t ctxsize = digest->ctxsize;
+
+	/* Replace the running digest */
+	memcpy ( transcript->running, transcript->finishing,
+		 ( digestsize + ctxsize ) );
 }
 
 /*****************************************************************************
@@ -663,6 +681,12 @@ int tlskey_verify ( struct tls_key_schedule *tlskey,
  * @v writer		Writer endpoint
  * @v phase		Traffic phase
  * @ret rc		Return status code
+ *
+ * For key schedules that include a ratchet mechanism, each call with
+ * an unchanged traffic phase consumes the current generation of
+ * traffic secret and replaces it with the next generation.  Repeated
+ * calls may therefore be used to obtain multiple generations of the
+ * traffic secret.
  */
 int tlskey_traffic ( struct tls_key_schedule *tlskey,
 		     const struct tls_endpoint *writer,
@@ -710,11 +734,6 @@ int tlskey_traffic ( struct tls_key_schedule *tlskey,
  * @v mac		MAC secret to fill in
  * @v mac_len		Length of MAC secret
  * @ret rc		Return status code
- *
- * For key schedules that include a ratchet mechanism, each call
- * consumes the current generation of traffic secret and replaces it
- * with the next generation.  Repeated calls may therefore be used to
- * obtain multiple generations of the cipher key material.
  */
 int tlskey_cipher ( struct tls_key_schedule *tlskey,
 		    const struct tls_endpoint *writer,
@@ -917,11 +936,10 @@ int tlskey_load ( struct tls_key_schedule *tlskey, int ems,
  * @v prefix		ClientHello prefix
  * @v prefix_len	Length of ClientHello prefix
  * @v binder		Binder value to fill in
- * @v binder_len	Length of binder value
  * @ret rc		Return status code
  */
 int tlskey_bind ( const struct tls_preshared_key *psk, const void *prefix,
-		  size_t prefix_len, void *binder, size_t binder_len ) {
+		  size_t prefix_len, void *binder ) {
 	const struct tls_key_schedule_operations *op = psk->op;
 	struct digest_algorithm *digest = psk->digest;
 	int rc;
@@ -941,10 +959,10 @@ int tlskey_bind ( const struct tls_preshared_key *psk, const void *prefix,
 		/* Generate binder value */
 		DBGC2 ( psk, "TLSKEY %p generating key binder:\n", psk );
 		DBGC2_HDA ( psk, 0, &psk->key, sizeof ( psk->key ) );
-		if ( ( rc = op->bind ( psk, out, binder, binder_len ) ) != 0 )
+		if ( ( rc = op->bind ( psk, out, binder ) ) != 0 )
 			return rc;
 		DBGC ( psk, "TLSKEY %p generated key binder:\n", psk );
-		DBGC_HDA ( psk, 0, binder, binder_len );
+		DBGC_HDA ( psk, 0, binder, psk->binder_len );
 
 		return 0;
 	}
@@ -1159,11 +1177,12 @@ static int tlskey_hkdf_verify ( struct tls_key_schedule *tlskey,
 	if ( verify_len != digestsize )
 		return -EINVAL;
 
-	/* Verification data is derived from handshake secrets */
-	if ( traffic->phase != &tls_handshake ) {
+	/* Verification data is derived from handshake or later secrets */
+	if ( ! ( ( traffic->phase == &tls_handshake ) ||
+		 ( traffic->phase == &tls_application ) ) ) {
 		DBGC ( tlskey, "TLSKEY %p cannot generate %s verification "
-		       "data without %s handshake traffic secrets\n",
-		       tlskey, end->name, end->name );
+		       "data with %s traffic secrets\n", tlskey, end->name,
+		       ( traffic->phase ? traffic->phase->name : "no" ) );
 		return -EPROTO;
 	}
 
@@ -1192,14 +1211,24 @@ static int tlskey_hkdf_traffic ( struct tls_key_schedule *tlskey,
 	size_t digestsize = digest->digestsize;
 	char label[ 13 /* "[c|s] [e|hs|ap] traffic" + NUL */ ];
 
-	/* Generate label */
-	snprintf ( label, sizeof ( label ), "%c %s traffic",
-		   writer->name[0], phase->label );
+	/* Generate or update traffic secret */
+	if ( ( phase == traffic->phase ) && ( phase == &tls_application ) ) {
 
-	/* Generate traffic secret */
-	tlskey_expand ( tlskey, tlskey->kdf.secret, label,
-			tlskey->transcript.finishing, digestsize,
-			traffic->secret, digestsize );
+		/* Update application traffic secret */
+		tlskey_expand ( tlskey, traffic->secret, "traffic upd", NULL,
+				0, traffic->secret, digestsize );
+
+	} else {
+
+		/* Generate label */
+		snprintf ( label, sizeof ( label ), "%c %s traffic",
+			   writer->name[0], phase->label );
+
+		/* Generate traffic secret */
+		tlskey_expand ( tlskey, tlskey->kdf.secret, label,
+				tlskey->transcript.finishing, digestsize,
+				traffic->secret, digestsize );
+	}
 
 	return 0;
 }
@@ -1223,8 +1252,6 @@ static int tlskey_hkdf_cipher ( struct tls_key_schedule *tlskey,
 				 size_t iv_len, void *mac __unused,
 				 size_t mac_len ) {
 	struct tls_traffic_secret *traffic = &tlskey->traffic[writer->index];
-	struct digest_algorithm *digest = tlskey->digest;
-	size_t digestsize = digest->digestsize;
 	void *secret = traffic->secret;
 
 	/* The key schedule does not define a way to generate MAC secrets */
@@ -1239,12 +1266,6 @@ static int tlskey_hkdf_cipher ( struct tls_key_schedule *tlskey,
 
 	/* Generate initialisation vector */
 	tlskey_expand ( tlskey, secret, "iv", NULL, 0, iv, iv_len );
-
-	/* Update traffic secret, if applicable */
-	if ( traffic->phase == &tls_application ) {
-		tlskey_expand ( tlskey, secret, "traffic upd", NULL, 0,
-				secret, digestsize );
-	}
 
 	return 0;
 }
@@ -1326,6 +1347,9 @@ static int tlskey_hkdf_save ( struct tls_key_schedule *tlskey,
 	tlskey_expand ( tlskey, tmp.master, "resumption", nonce, nonce_len,
 			psk->key.resumption, digestsize );
 
+	/* Set binder length */
+	psk->binder_len = digestsize;
+
 	/* Clear temporary secrets */
 	memset ( &tmp, 0, sizeof ( tmp ) );
 
@@ -1363,12 +1387,10 @@ static int tlskey_hkdf_load ( struct tls_key_schedule *tlskey,
  * @v psk		Pre-shared key
  * @v hash		Partial transcript hash
  * @v binder		Binder value to fill in
- * @v binder_len	Length of binder value
  * @ret rc		Return status code
  */
 static int tlskey_hkdf_bind ( const struct tls_preshared_key *psk,
-			      const void *hash, void *binder,
-			      size_t binder_len ) {
+			      const void *hash, void *binder ) {
 	struct digest_algorithm *digest = psk->digest;
 	size_t digestsize = digest->digestsize;
 	uint8_t empty[digestsize];
@@ -1377,7 +1399,7 @@ static int tlskey_hkdf_bind ( const struct tls_preshared_key *psk,
 	} tmp;
 
 	/* Binder value must be a complete digest output */
-	if ( binder_len != digestsize )
+	if ( psk->binder_len != digestsize )
 		return -EINVAL;
 
 	/* Extract temporary copy of early secret */
@@ -1395,7 +1417,7 @@ static int tlskey_hkdf_bind ( const struct tls_preshared_key *psk,
 	/* Generate binder */
 	tlskey_hkdf_finished ( digest, tmp.key, hash, binder );
 	DBGC2 ( psk, "TLSKEY %p binder:\n", psk );
-	DBGC2_HDA ( psk, 0, binder, binder_len );
+	DBGC2_HDA ( psk, 0, binder, psk->binder_len );
 
 	/* Clear temporary secrets */
 	memset ( &tmp, 0, sizeof ( tmp ) );
@@ -1853,12 +1875,12 @@ static int tlskey_hash_load ( struct tls_key_schedule *tlskey,
  * @v binder_len	Length of binder value
  * @ret rc		Return status code
  */
-static int tlskey_hash_bind ( const struct tls_preshared_key *psk __unused,
+static int tlskey_hash_bind ( const struct tls_preshared_key *psk,
 			      const void *hash __unused,
-			      void *binder __unused, size_t binder_len ) {
+			      void *binder __unused ) {
 
 	/* Binder values are not supported */
-	if ( binder_len )
+	if ( psk->binder_len )
 		return -ENOTSUP;
 
 	return 0;

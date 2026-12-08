@@ -39,6 +39,7 @@ FILE_SECBOOT ( PERMITTED );
 #include <ipxe/iobuf.h>
 #include <ipxe/xfer.h>
 #include <ipxe/open.h>
+#include <ipxe/timer.h>
 #include <ipxe/x509.h>
 #include <ipxe/privkey.h>
 #include <ipxe/certstore.h>
@@ -194,6 +195,14 @@ FILE_SECBOOT ( PERMITTED );
 #define EINFO_EPROTO_RETRY						\
 	__einfo_uniqify ( EINFO_EPROTO, 0x05,				\
 			  "Illegal retry request" )
+#define EPROTO_PSK __einfo_error ( EINFO_EPROTO_PSK )
+#define EINFO_EPROTO_PSK						\
+	__einfo_uniqify ( EINFO_EPROTO, 0x06,				\
+			  "Invalid selected pre-shared key" )
+#define EPROTO_KEY_UPDATE __einfo_error ( EINFO_EPROTO_KEY_UPDATE )
+#define EINFO_EPROTO_KEY_UPDATE						\
+	__einfo_uniqify ( EINFO_EPROTO, 0x07,				\
+			  "Illegal key update" )
 
 /* Avoid dragging in RSA support unconditionally */
 struct pubkey_algorithm rsa_algorithm __attribute__ (( weak ));
@@ -389,9 +398,6 @@ static void free_tls_session ( struct refcnt *refcnt ) {
 	/* Sanity check */
 	assert ( list_empty ( &session->conn ) );
 
-	/* Remove from list of sessions */
-	list_del ( &session->list );
-
 	/* Clear pre-shared identity */
 	channel_clear_preshared ( &session->psid );
 
@@ -418,6 +424,7 @@ static void free_tls ( struct refcnt *refcnt ) {
 
 	/* Free dynamically-allocated resources */
 	zfree ( tls->new_ticket.data );
+	zfree ( tls->new_nonce.data );
 	tls_clear_digest ( tls );
 	zfree ( tls->verify.dynamic );
 	zfree ( tls->cookie.data );
@@ -430,6 +437,8 @@ static void free_tls ( struct refcnt *refcnt ) {
 	free_iob ( tls->rx.handshake );
 	privkey_put ( tls->client.key );
 	x509_chain_put ( tls->client.chain );
+	zfree ( tls->client.context.data );
+	zfree ( tls->client.sigs.data );
 	x509_chain_put ( tls->server.chain );
 	x509_root_put ( tls->server.root );
 
@@ -481,8 +490,11 @@ static void tls_close ( struct tls_connection *tls, int rc ) {
  */
 static void tls_close_alert ( struct tls_connection *tls, int rc ) {
 
-	/* Send closure alert */
-	tls_send_alert ( tls, TLS_ALERT_WARNING, TLS_ALERT_CLOSE_NOTIFY );
+	/* Send closure alert (if not already closed) */
+	if ( ! list_empty ( &tls->list ) ) {
+		tls_send_alert ( tls, TLS_ALERT_WARNING,
+				 TLS_ALERT_CLOSE_NOTIFY );
+	}
 
 	/* Close connection */
 	tls_close ( tls, rc );
@@ -1011,29 +1023,6 @@ static int tls_pending_cipher ( struct tls_connection *tls,
 /**
  * Find TLS signature and hash algorithm
  *
- * @v pubkey		Public-key algorithm
- * @v digest		Digest algorithm
- * @ret sig_hash	Signature and hash algorithm, or NULL
- */
-static struct tls_signature_hash_algorithm *
-tls_signature_hash_algorithm ( struct pubkey_algorithm *pubkey,
-			       struct digest_algorithm *digest ) {
-	struct tls_signature_hash_algorithm *sig_hash;
-
-	/* Identify signature and hash algorithm */
-	for_each_table_entry ( sig_hash, TLS_SIG_HASH_ALGORITHMS ) {
-		if ( ( sig_hash->pubkey == pubkey ) &&
-		     ( sig_hash->digest == digest ) ) {
-			return sig_hash;
-		}
-	}
-
-	return NULL;
-}
-
-/**
- * Find TLS signature and hash algorithm
- *
  * @v code		Signature and hash algorithm identifier
  * @ret sig_hash	Signature and hash algorithm, or NULL
  */
@@ -1045,6 +1034,63 @@ tls_find_signature_hash ( unsigned int code ) {
 	for_each_table_entry ( sig_hash, TLS_SIG_HASH_ALGORITHMS ) {
 		if ( sig_hash->code == code )
 			return sig_hash;
+	}
+
+	return NULL;
+}
+
+/**
+ * Check applicability of signature and hash algorithm to certificate
+ *
+ * @v tls		TLS connection
+ * @v sig_hash		Signature and hash algorithm
+ * @v cert		Certificate
+ * @ret applies		Algorithm applies to this certificate
+ */
+static int
+tls_signature_hash_applies ( struct tls_connection *tls,
+			     struct tls_signature_hash_algorithm *sig_hash,
+			     struct x509_certificate *cert ) {
+	struct asn1_algorithm *algorithm = cert->subject.public_key.algorithm;
+	struct asn1_algorithm *parameter = cert->subject.public_key.parameter;
+
+	/* Check applicability */
+	return ( ( ( sig_hash->algorithm == NULL ) ||
+		   ( sig_hash->algorithm == algorithm ) ) &&
+		 ( ( ! tls_version ( tls, TLS_VERSION_TLS_1_3 ) ) ||
+		   ( sig_hash->parameter == NULL ) ||
+		   ( sig_hash->parameter == parameter ) ) );
+}
+
+/**
+ * Select signature and hash algorithm
+ *
+ * @v tls		TLS connection
+ * @v cert		Certificate
+ * @v codes		Signature and hash algorithm identifiers
+ * @ret sig_hash	Signature and hash algorithm, or NULL
+ */
+static struct tls_signature_hash_algorithm *
+tls_select_signature_hash ( struct tls_connection *tls,
+			    struct x509_certificate *cert,
+			    const struct tls_cursor *codes ) {
+	uint16_t __attribute__ (( aligned ( 1 ) )) *code = codes->data;
+	unsigned int count = ( codes->len / sizeof ( *code ) );
+	struct tls_signature_hash_algorithm *sig_hash;
+
+	/* Select first matching signature and hash algorithm */
+	while ( count-- ) {
+
+		/* Identify signature and hash algorithm */
+		sig_hash = tls_find_signature_hash ( *(code++) );
+		if ( ! sig_hash )
+			continue;
+
+		/* Check applicability */
+		if ( ! tls_signature_hash_applies ( tls, sig_hash, cert ) )
+			continue;
+
+		return sig_hash;
 	}
 
 	return NULL;
@@ -1431,8 +1477,7 @@ static int tls_hash_sign ( struct tls_connection *tls,
 	int rc;
 
 	/* Identify algorithms */
-	if ( sig_hash->algorithm &&
-	     ( sig_hash->algorithm != cert->subject.public_key.algorithm ) ) {
+	if ( ! tls_signature_hash_applies ( tls, sig_hash, cert ) ) {
 		DBGC ( tls, "TLS %p cannot use %s public key\n",
 		       tls, cert->subject.public_key.algorithm->name );
 		return -EPERM_KEY_EXCHANGE;
@@ -1480,8 +1525,7 @@ static int tls_hash_verify ( struct tls_connection *tls,
 	int rc;
 
 	/* Identify algorithms */
-	if ( sig_hash->algorithm &&
-	     ( sig_hash->algorithm != cert->subject.public_key.algorithm ) ) {
+	if ( ! tls_signature_hash_applies ( tls, sig_hash, cert ) ) {
 		DBGC ( tls, "TLS %p cannot use %s public key\n",
 		       tls, cert->subject.public_key.algorithm->name );
 		return -EPERM_KEY_EXCHANGE;
@@ -1589,6 +1633,7 @@ static int tls_channel_save ( struct secure_channel *channel,
 		container_of ( channel, struct tls_connection, channel );
 	struct tls_session *session =
 		container_of ( psid, struct tls_session, psid );
+	struct tls_cursor *nonce = &tls->new_nonce;
 	int rc;
 
 	/* We support saving pre-shared keys only once the secure
@@ -1603,7 +1648,7 @@ static int tls_channel_save ( struct secure_channel *channel,
 	}
 
 	/* Save key material */
-	if ( ( rc = tlskey_save ( &tls->key, NULL, 0,
+	if ( ( rc = tlskey_save ( &tls->key, nonce->data, nonce->len,
 				  &session->psk ) ) != 0 ) {
 		DBGC ( tls, "TLS %p could not save key material: %s\n",
 		       tls, strerror ( rc ) );
@@ -1751,13 +1796,16 @@ static int tls_session ( struct tls_connection *tls, const char *name ) {
 	session->root = x509_root_get ( tls->server.root );
 	session->key = privkey_get ( tls->client.key );
 	INIT_LIST_HEAD ( &session->conn );
-	list_add ( &session->list, &tls_sessions );
 
 	/* Generate random initial session ID */
 	tls->session = session;
 	tls_set_session_id ( tls );
 	DBGC ( tls, "TLS %p created session %s:\n", tls, name );
 	DBGC_HDA ( tls, 0, session->id.data, session->id.len );
+
+	/* Add to session cache */
+	ref_get ( &session->refcnt );
+	list_add ( &session->list, &tls_sessions );
 
 	return 0;
 
@@ -1812,6 +1860,17 @@ static int tls_save ( struct tls_connection *tls ) {
 			   session->ticket.len );
 	}
 
+	/* Record creation time */
+	session->created = currticks();
+
+	/* Record new session ticket age addend */
+	session->age = tls->new_age;
+
+	/* Consume new session nonce, if provided */
+	zfree ( tls->new_nonce.data );
+	tls->new_nonce.data = NULL;
+	tls->new_nonce.len = 0;
+
 	return 0;
 }
 
@@ -1838,6 +1897,39 @@ static int tls_resume ( struct tls_connection *tls ) {
 
 	return 0;
 }
+
+/**
+ * Discard a cached session
+ *
+ * @ret discarded	Number of cached items discarded
+ */
+static unsigned int tls_discard ( void ) {
+	struct tls_session *session;
+
+	/* Discard any session for which the only reference is held by
+	 * the cache itself.
+	 */
+	list_for_each_entry ( session, &tls_sessions, list ) {
+
+		/* Skip sessions for which another reference is held */
+		if ( session->refcnt.count > 0 )
+			continue;
+
+		/* Discard session */
+		DBGC ( &tls_sessions, "TLS discarding session %s\n",
+		       session->name );
+		list_del ( &session->list );
+		ref_put ( &session->refcnt );
+		return 1;
+	}
+
+	return 0;
+}
+
+/** Session cache discarder */
+struct cache_discarder tls_discarder __cache_discarder ( CACHE_NORMAL ) = {
+	.discard = tls_discard,
+};
 
 /******************************************************************************
  *
@@ -1967,7 +2059,26 @@ static struct io_buffer * tls_alloc_handshake ( struct tls_connection *tls,
  */
 static int tls_send_handshake ( struct tls_connection *tls,
 				struct io_buffer *iobuf ) {
+	const union tls_handshake_header *handshake;
 	int rc;
+
+	/* Sanity check */
+	assert ( iob_len ( iobuf ) >= sizeof ( *handshake ) );
+	handshake = iobuf->data;
+
+	/* Add to transcript digest if this handshake contributes to
+	 * the client negotiation (i.e. if client negotiation is still
+	 * pending).
+	 *
+	 * Always add Certificate and Certificate Verify handshakes
+	 * (which may be used for post-handshake authentication after
+	 * both ends have completed negotiation).
+	 */
+	if ( is_pending ( &tls->client.negotiation ) ||
+	     ( handshake->type == TLS_CERTIFICATE ) ||
+	     ( handshake->type == TLS_CERTIFICATE_VERIFY ) ) {
+		tls_add_handshake ( tls, iobuf->data, iob_len ( iobuf ) );
+	}
 
 	/* Send record */
 	if ( ( rc = tls_send_record ( tls, TLS_TYPE_HANDSHAKE,
@@ -1989,6 +2100,7 @@ static int tls_replay_handshake ( struct tls_connection *tls,
 				  struct io_buffer *iobuf ) {
 
 	/* Add to transcript digest */
+	assert ( is_pending ( &tls->client.negotiation ) );
 	tls_add_handshake ( tls, iobuf->data, iob_len ( iobuf ) );
 
 	/* Free I/O buffer */
@@ -2013,21 +2125,29 @@ static int tls_client_hello ( struct tls_connection *tls,
 	struct tls_named_group *group;
 	struct {
 		struct tls_client_hello hello;
+		struct tls_psk_binder_entry binder;
 		struct tls_named_group_list groups;
+		struct tls_psk_identity identity;
 		struct tls_key_share_entry key;
 		struct tls_key_share_client_hello keys;
 		struct tls_server_name name;
 		struct tls_server_name_list names;
+		struct tls_offered_psks psks;
+		struct tls_psk_key_exchange_modes pskmodes;
 		struct tls_renegotiation_info reneg;
 		struct tls_signature_scheme_list sigs;
 		struct tls_supported_versions supvers;
 	} s;
 	struct tls_client_hello *hello = &s.hello;
+	struct tls_psk_binder_entry *binder = &s.binder;
 	struct tls_named_group_list *groups = &s.groups;
+	struct tls_psk_identity *identity = &s.identity;
 	struct tls_key_share_entry *key = &s.key;
 	struct tls_key_share_client_hello *keys = &s.keys;
 	struct tls_server_name *name = &s.name;
 	struct tls_server_name_list *names = &s.names;
+	struct tls_offered_psks *psks = &s.psks;
+	struct tls_psk_key_exchange_modes *pskmodes = &s.pskmodes;
 	struct tls_renegotiation_info *reneg = &s.reneg;
 	struct tls_signature_scheme_list *sigs = &s.sigs;
 	struct tls_supported_versions *supvers = &s.supvers;
@@ -2036,8 +2156,11 @@ static int tls_client_hello ( struct tls_connection *tls,
 	struct io_buffer *iobuf;
 	uint16_t *code;
 	uint8_t *compression;
+	uint8_t *pskmode;
 	uint8_t *frag;
 	uint8_t empty[0];
+	size_t bind_len;
+	unsigned long elapsed;
 	unsigned int version;
 	unsigned int i;
 	int rc;
@@ -2066,8 +2189,16 @@ static int tls_client_hello ( struct tls_connection *tls,
 	if ( ! groups->list.len )
 		ext->groups.len = 0;
 
+	/* Prepare PskKeyExchangeModes extension */
+	pskmodes->list.len = sizeof ( *pskmode );
+	tls_size ( tls_psk_key_exchange_modes, version, pskmodes,
+		   &ext->pskmodes );
+
 	/* Prepare ExtendedMasterSecret extension */
 	ext->ems.data = empty;
+
+	/* Prepare PostHandshakeAuth extension */
+	ext->postauth.data = empty;
 
 	/* Prepare MaxFragmentLength extension */
 	ext->frag.len = sizeof ( *frag );
@@ -2088,6 +2219,18 @@ static int tls_client_hello ( struct tls_connection *tls,
 	ext->ticket.len = session->ticket.len;
 	if ( ! session->ticket.len )
 		ext->ticket.data = empty;
+
+	/* Prepare PreSharedKey extension */
+	if ( session->psk.binder_len ) {
+		identity->identity.data = session->ticket.data;
+		identity->identity.len = session->ticket.len;
+		tls_size ( tls_psk_identity, version, identity,
+			   &psks->identities );
+		binder->binder.len = session->psk.binder_len;
+		tls_size ( tls_psk_binder_entry, version, binder,
+			   &psks->binders );
+		tls_size ( tls_offered_psks, version, psks, &ext->psks );
+	}
 
 	/* Prepare KeyShareClientHello extension */
 	key->group = &tls->group->code;
@@ -2152,12 +2295,23 @@ static int tls_client_hello ( struct tls_connection *tls,
 		assert ( i == TLS_NUM_NAMED_GROUPS );
 	}
 
+	/* Build PskKeyExchangeModes extension  */
+	tls_build ( tls_psk_key_exchange_modes, version, pskmodes,
+		    &ext->pskmodes );
+	pskmode = pskmodes->list.data;
+	*pskmode = TLS_PSK_MODE_DHE_KE;
+
 	/* Build MaxFragmentLength extension */
 	frag = ext->frag.data;
 	*frag = TLS_MAX_FRAGMENT_LENGTH_VALUE;
 
 	/* Build RenegotiationInfo extension */
 	tls_build ( tls_renegotiation_info, version, reneg, &ext->reneg );
+
+	/* Build PreSharedKey extension */
+	tls_build ( tls_offered_psks, version, psks, &ext->psks );
+	tls_build ( tls_psk_identity, version, identity, &psks->identities );
+	tls_build ( tls_psk_binder_entry, version, binder, &psks->binders );
 
 	/* Build KeyShareClientHello extension */
 	tls_build ( tls_key_share_client_hello, version, keys, &ext->keys );
@@ -2169,10 +2323,26 @@ static int tls_client_hello ( struct tls_connection *tls,
 		}
 	}
 
+	/* Calculate pre-shared key binder, if applicable */
+	if ( binder->binder.len ) {
+		elapsed = ( tls->started - session->created );
+		*identity->age = htonl ( session->age +
+					 ( elapsed / TICKS_PER_MS ) );
+		bind_len = ( ( psks->identities.data - iobuf->data ) +
+			     psks->identities.len );
+		if ( ( rc = tlskey_bind ( &session->psk, iobuf->data, bind_len,
+					  binder->binder.data ) ) != 0 ) {
+			DBGC ( tls, "TLS %p could not bind pre-shared key: "
+			       "%s\n", tls, strerror ( rc ) );
+			goto err_bind;
+		}
+	}
+
 	/* Transmit (or digest) record */
 	if ( ( rc = action ( tls, iob_disown ( iobuf ) ) ) != 0 )
 		goto err_action;
 
+ err_bind:
  err_action:
  err_key:
 	free_iob ( iobuf );
@@ -2225,6 +2395,8 @@ static int tls_send_certificate ( struct tls_connection *tls ) {
 	}
 
 	/* Prepare Certificate */
+	certificate->context.data = tls->client.context.data;
+	certificate->context.len = tls->client.context.len;
 	list_for_each_entry ( link, &tls->client.chain->links, list ) {
 		cert = link->cert;
 		DBGC ( tls, "TLS %p sending client certificate %s\n",
@@ -2268,6 +2440,11 @@ static int tls_send_certificate ( struct tls_connection *tls ) {
 	/* Transmit record */
 	if ( ( rc = tls_send_handshake ( tls, iob_disown ( iobuf ) ) ) != 0 )
 		goto err_send;
+
+	/* Free certificate request context (if any) */
+	zfree ( tls->client.context.data );
+	tls->client.context.data = NULL;
+	tls->client.context.len = 0;
 
  err_send:
 	free_iob ( iobuf );
@@ -2362,8 +2539,6 @@ static int tls_send_certificate_verify ( struct tls_connection *tls ) {
 	struct tls_signature_hash_algorithm tmp;
 	struct tls_digitally_signed dsig;
 	struct x509_certificate *cert;
-	struct pubkey_algorithm *pubkey;
-	struct digest_algorithm *digest;
 	struct tls_cursor cursor;
 	struct io_buffer *iobuf;
 	int rc;
@@ -2380,18 +2555,18 @@ static int tls_send_certificate_verify ( struct tls_connection *tls ) {
 		rc = -ENOENT_CERT;
 		goto err_cert;
 	}
-	pubkey = cert->subject.public_key.algorithm->pubkey;
 
 	/* Identify signature and hash algorithm */
 	if ( tls_version ( tls, TLS_VERSION_TLS_1_2 ) ) {
 
 		/* TLSv1.2 and above use explicit algorithm identifiers */
-		digest = tls->key.digest;
-		sig_hash = tls_signature_hash_algorithm ( pubkey, digest );
+		sig_hash = tls_select_signature_hash ( tls, cert,
+						       &tls->client.sigs );
 		if ( ! sig_hash ) {
-			DBGC ( tls, "TLS %p could not identify (%s,%s) "
-			       "signature and hash algorithm\n", tls,
-			       pubkey->name, digest->name );
+			DBGC ( tls, "TLS %p has no usable signature and "
+			       "hash algorithm:\n", tls );
+			DBGC_HDA ( tls, 0, tls->client.sigs.data,
+				   tls->client.sigs.len );
 			rc = -ENOTSUP_SIG_HASH;
 			goto err_sig_hash;
 		}
@@ -2401,8 +2576,8 @@ static int tls_send_certificate_verify ( struct tls_connection *tls ) {
 		/* TLSv1.1 and below use fixed algorithms */
 		sig_hash = &tmp;
 		memset ( sig_hash, 0, sizeof ( *sig_hash ) );
-		sig_hash->pubkey = pubkey;
-		sig_hash->digest = ( ( pubkey == &rsa_algorithm ) ?
+		sig_hash->pubkey = cert->subject.public_key.algorithm->pubkey;
+		sig_hash->digest = ( ( sig_hash->pubkey == &rsa_algorithm ) ?
 				     &md5_sha1_algorithm : &sha1_algorithm );
 	}
 
@@ -2434,6 +2609,11 @@ static int tls_send_certificate_verify ( struct tls_connection *tls ) {
 	/* Transmit record */
 	if ( ( rc = tls_send_handshake ( tls, iob_disown ( iobuf ) ) ) != 0 )
 		goto err_send;
+
+	/* Free requested signature and hash algorithms (if any) */
+	zfree ( tls->client.sigs.data );
+	tls->client.sigs.data = NULL;
+	tls->client.sigs.len = 0;
 
  err_send:
 	free_iob ( iobuf );
@@ -2514,6 +2694,7 @@ static int tls_send_finished ( struct tls_connection *tls ) {
 	 * activated until after sending the record.
 	 */
 	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) &&
+	     ( ! tls_ready ( tls ) ) &&
 	     ( ( rc = tls_prep_cipher ( tls, cipherspec,
 					&tls_application ) ) != 0 ) ) {
 		goto err_prep;
@@ -2522,6 +2703,10 @@ static int tls_send_finished ( struct tls_connection *tls ) {
 	/* Transmit record */
 	if ( ( rc = tls_send_handshake ( tls, iob_disown ( iobuf ) ) ) != 0 )
 		goto err_send;
+
+	/* Do nothing more if this is a post-handshake authentication */
+	if ( tls_ready ( tls ) )
+		goto post_handshake_auth;
 
 	/* Change the (already prepared) cipher specification */
 	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) &&
@@ -2540,11 +2725,66 @@ static int tls_send_finished ( struct tls_connection *tls ) {
 
  err_establish:
  err_change:
+ post_handshake_auth:
  err_send:
  err_prep:
  err_verify:
 	free_iob ( iobuf );
  err_alloc:
+	return rc;
+}
+
+/**
+ * Transmit Key Update record
+ *
+ * @v tls		TLS connection
+ * @ret rc		Return status code
+ */
+static int tls_send_key_update ( struct tls_connection *tls ) {
+	struct {
+		struct tls_key_update update;
+	} s;
+	struct tls_key_update *update = &s.update;
+	struct tls_cursor cursor;
+	struct io_buffer *iobuf;
+	int rc;
+
+	/* Initialise data structures */
+	memset ( &s, 0, sizeof ( s ) );
+
+	/* Prepare KeyUpdate structure */
+	if ( ( rc = tls_size ( tls_key_update, tls->version, update,
+			       &cursor ) ) != 0 ) {
+		DBGC ( tls, "TLS %p could not size KeyUpdate: %s\n",
+		       tls, strerror ( rc ) );
+		goto err_size;
+	}
+
+	/* Allocate I/O buffer */
+	iobuf = tls_alloc_handshake ( tls, &cursor, TLS_KEY_UPDATE );
+	if ( ! iobuf ) {
+		rc = -ENOMEM;
+		goto err_alloc;
+	}
+
+	/* Build KeyUpdate structure */
+	tls_build ( tls_key_update, tls->version, update, &cursor );
+
+	/* Transmit record */
+	if ( ( rc = tls_send_handshake ( tls, iob_disown ( iobuf ) ) ) != 0 )
+		goto err_send;
+
+	/* Change transmit cipher spec */
+	if ( ( rc = tls_change_cipher ( tls, &tls->tx.cipherspec,
+					&tls_application ) ) != 0 ) {
+		goto err_change;
+	}
+
+ err_change:
+ err_send:
+	free_iob ( iobuf );
+ err_alloc:
+ err_size:
 	return rc;
 }
 
@@ -2677,7 +2917,9 @@ static int tls_new_hello_request ( struct tls_connection *tls,
 	}
 
 	/* Fail unless server supports secure renegotiation */
-	if ( ! ( tls->secure_renegotiation && tls->extended_master_secret ) ) {
+	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) ||
+	     ( ! tls->secure_renegotiation ) ||
+	     ( ! tls->extended_master_secret ) ) {
 		DBGC ( tls, "TLS %p refusing to renegotiate insecurely\n",
 		       tls );
 		return -EPERM_RENEG_INSECURE;
@@ -2703,6 +2945,7 @@ static int tls_new_server_hello ( struct tls_connection *tls,
 	struct tls_server_hello hello;
 	struct tls_renegotiation_info reneg;
 	struct tls_supported_version supver;
+	struct tls_pre_shared_key_extension psk;
 	union tls_key_share_server key;
 	union tls_server_random *random;
 	const uint8_t *key_map;
@@ -2738,7 +2981,7 @@ static int tls_new_server_hello ( struct tls_connection *tls,
 		return rc;
 	}
 
-	/* Parse KeyShareEntry, if present */
+	/* Parse KeyShareEntry structure, if present */
 	retry = ( memcmp ( random, &tls_hrr_magic,
 			   sizeof ( *random ) ) == 0 );
 	key_map = ( retry ? tls_key_share_hello_retry_request_map :
@@ -2749,6 +2992,19 @@ static int tls_new_server_hello ( struct tls_connection *tls,
 		       tls, ( retry ? "HelloRetryRequest" : "ServerHello" ),
 		       strerror ( rc ) );
 		return rc;
+	}
+
+	/* Parse PreSharedKey structure, if present */
+	if ( ( rc = tls_parse_opt ( tls_pre_shared_key_extension, tls->version,
+				    &hello.ext.psk, &psk ) ) != 0 ) {
+		DBGC ( tls, "TLS %p could not parse PreSharedKey: %s\n",
+		       tls, strerror ( rc ) );
+		return rc;
+	}
+	if ( psk.selected && ( *psk.selected != 0 ) ) {
+		DBGC ( tls, "TLS %p invalid selected identity %d\n",
+		       tls, ntohs ( *psk.selected ) );
+		return -EPROTO_PSK;
 	}
 
 	/* Refuse repeated retries */
@@ -2803,7 +3059,9 @@ static int tls_new_server_hello ( struct tls_connection *tls,
 	}
 
 	/* Handle extended master secret */
-	tls->extended_master_secret = ( !! hello.ext.ems.data );
+	tls->extended_master_secret =
+		( tls_version ( tls, TLS_VERSION_TLS_1_3 ) ||
+		  ( !! hello.ext.ems.data ) );
 
 	/* Check session ID */
 	if ( hello.session_id.len &&
@@ -2811,10 +3069,11 @@ static int tls_new_server_hello ( struct tls_connection *tls,
 	     ( memcmp ( hello.session_id.data, session->id.data,
 			hello.session_id.len ) == 0 ) ) {
 
-		/* Session ID match: resume session for TLSv1.2 or earlier */
-		if ( ( ! tls_version ( tls, TLS_VERSION_TLS_1_3 ) ) &&
-		     ( rc = tls_resume ( tls ) ) != 0 ) {
-			return rc;
+		/* Session ID match: resume session if applicable */
+		if ( psk.selected ||
+		     ( ! tls_version ( tls, TLS_VERSION_TLS_1_3 ) ) ) {
+			if ( ( rc = tls_resume ( tls ) ) != 0 )
+				return rc;
 		}
 
 	} else {
@@ -2895,16 +3154,22 @@ static int tls_new_session_ticket ( struct tls_connection *tls,
 		return rc;
 	}
 
-	/* Ignore as-yet unsupported session tickets */
-	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) ) {
-		DBGC ( tls, "TLS %p ignoring unsupported New Session Ticket\n",
-		       tls );
-		return 0;
-	}
+	/* Record age addend */
+	tls->new_age = ( ticket.age ? ntohl ( *ticket.age ) : 0 );
+
+	/* Record nonce */
+	if ( ( rc = tls_copy ( &ticket.nonce, &tls->new_nonce ) ) != 0 )
+		return rc;
 
 	/* Record ticket */
 	if ( ( rc = tls_copy ( &ticket.ticket, &tls->new_ticket ) ) != 0 )
 		return rc;
+
+	/* Apply immediately, if applicable */
+	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) &&
+	     ( tls->new_ticket.len != 0 ) && tls_ready ( tls ) ) {
+		tls_save ( tls );
+	}
 
 	return 0;
 }
@@ -3113,13 +3378,52 @@ static int tls_new_server_key_exchange ( struct tls_connection *tls,
  */
 static int
 tls_new_certificate_request ( struct tls_connection *tls,
-			      const struct tls_cursor *cursor __unused ) {
+			      const struct tls_cursor *cursor ) {
+	union {
+		struct tls_certificate_request_old old;
+		struct tls_certificate_request_new new;
+	} request;
+	struct tls_cursor *context;
+	struct tls_cursor *sigs;
 	struct x509_certificate *cert;
+	unsigned int version = tls->version;
 	int rc;
 
-	/* We can only send a single certificate, so there is no point
-	 * in parsing the Certificate Request.
-	 */
+	/* Parse CertificateRequest structure */
+	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) ) {
+
+		/* Parse new-format CertificateRequest structure */
+		if ( ( rc = tls_parse ( tls_certificate_request_new, version,
+					cursor, &request.new ) ) != 0 ) {
+			DBGC ( tls, "TLS %p could not parse Certificate"
+			       "Request: %s\n", tls, strerror ( rc ) );
+			return rc;
+		}
+		context = &request.new.context;
+		sigs = &request.new.ext.sigs;
+
+	} else {
+
+		/* Parse old-format CertificateRequest structure */
+		if ( ( rc = tls_parse ( tls_certificate_request_old, version,
+					cursor, &request.old ) ) != 0 ) {
+			DBGC ( tls, "TLS %p could not parse Certificate"
+			       "Request: %s\n", tls, strerror ( rc ) );
+			return rc;
+		}
+		context = NULL;
+		sigs = &request.old.sigs;
+	}
+
+	/* Record request context, if applicable */
+	if ( context &&
+	     ( ( rc = tls_copy ( context, &tls->client.context ) ) != 0 ) ) {
+		return rc;
+	}
+
+	/* Record requested signature and hash algorithms */
+	if ( ( rc = tls_copy ( sigs, &tls->client.sigs ) ) != 0 )
+		return rc;
 
 	/* Free any existing client certificate chain */
 	x509_chain_put ( tls->client.chain );
@@ -3127,10 +3431,8 @@ tls_new_certificate_request ( struct tls_connection *tls,
 
 	/* Create client certificate chain */
 	tls->client.chain = x509_alloc_chain();
-	if ( ! tls->client.chain ) {
-		rc = -ENOMEM;
-		goto err_alloc;
-	}
+	if ( ! tls->client.chain )
+		return -ENOMEM;
 
 	/* Determine client certificate to be sent, if any */
 	cert = x509_find_key ( NULL, tls->client.key );
@@ -3140,12 +3442,14 @@ tls_new_certificate_request ( struct tls_connection *tls,
 
 		/* Append client certificate to chain */
 		if ( ( rc = x509_append ( tls->client.chain, cert ) ) != 0 )
-			goto err_append;
+			return rc;
 
 		/* Append any relevant issuer certificates */
 		if ( ( rc = x509_auto_append ( tls->client.chain,
-					       &certstore ) ) != 0 )
-			goto err_auto_append;
+					       &certstore ) ) != 0 ) {
+			return rc;
+		}
+
 	} else {
 
 		/* Send an empty certificate chain */
@@ -3153,14 +3457,17 @@ tls_new_certificate_request ( struct tls_connection *tls,
 		       "to private key\n", tls );
 	}
 
-	return 0;
+	/* Schedule post-handshake authentication, if applicable */
+	if ( tls_ready ( tls ) ) {
+		tlskey_rewind ( &tls->key );
+		tls->tx.pending |= TLS_TX_CERTIFICATE;
+		if ( cert )
+			tls->tx.pending |= TLS_TX_CERTIFICATE_VERIFY;
+		tls->tx.pending |= TLS_TX_FINISHED;
+		tls_tx_resume ( tls );
+	}
 
- err_auto_append:
- err_append:
-	x509_chain_put ( tls->client.chain );
-	tls->client.chain = NULL;
- err_alloc:
-	return rc;
+	return 0;
 }
 
 /**
@@ -3199,6 +3506,7 @@ static int tls_new_server_hello_done ( struct tls_connection *tls,
  */
 static int tls_new_finished ( struct tls_connection *tls,
 			      const struct tls_cursor *cursor ) {
+	int ems = tls->extended_master_secret;
 	int rc;
 
 	/* Confirm peer identity */
@@ -3216,7 +3524,7 @@ static int tls_new_finished ( struct tls_connection *tls,
 	if ( tls_version ( tls, TLS_VERSION_TLS_1_3 ) ) {
 
 		/* Generate master secret */
-		if ( ( rc = tlskey_master ( &tls->key, 1 ) ) != 0 ) {
+		if ( ( rc = tlskey_master ( &tls->key, ems ) ) != 0 ) {
 			DBGC ( tls, "TLS %p could not generate master secret: "
 			       "%s\n", tls, strerror ( rc ) );
 			return rc;
@@ -3246,6 +3554,48 @@ static int tls_new_finished ( struct tls_connection *tls,
 		/* Client has already finished: establish session */
 		if ( ( rc = tls_establish ( tls ) ) != 0 )
 			return rc;
+	}
+
+	return 0;
+}
+
+/**
+ * Receive new Key Update handshake record
+ *
+ * @v tls		TLS connection
+ * @v cursor		Plaintext handshake record
+ * @ret rc		Return status code
+ */
+static int tls_new_key_update ( struct tls_connection *tls,
+				const struct tls_cursor *cursor ) {
+	struct tls_key_update update;
+	int rc;
+
+	/* Parse KeyUpdate structure */
+	if ( ( rc = tls_parse ( tls_key_update, tls->version, cursor,
+				&update ) ) != 0 ) {
+		DBGC ( tls, "TLS %p could not parse KeyUpdate: %s\n",
+		       tls, strerror ( rc ) );
+		return rc;
+	}
+
+	/* Fail if we have not yet received the server Finished */
+	if ( is_pending ( &tls->server.negotiation ) ) {
+		DBGC ( tls, "TLS %p received premature KeyUpdate\n", tls );
+		return -EPROTO_KEY_UPDATE;
+	}
+
+	/* Schedule receive key update */
+	tls->rx.cipherspec.pending = &tls_application;
+
+	/* Schedule transmit key update, if requested.  Ignore update
+	 * requests if we have not yet completed negotiation and
+	 * started using our own application traffic secret.
+	 */
+	if ( ( *update.requested == TLS_KEY_UPDATE_REQUESTED ) &&
+	     ( ! is_pending ( &tls->client.negotiation ) ) ) {
+		tls->tx.pending |= TLS_TX_KEY_UPDATE;
+		tls_tx_resume ( tls );
 	}
 
 	return 0;
@@ -3287,6 +3637,7 @@ static int tls_new_handshake ( struct tls_connection *tls,
 	struct tls_cursor cursor;
 	size_t remaining;
 	size_t len;
+	int pending;
 	int rc;
 
 	while ( ( remaining = iob_len ( iobuf ) ) ) {
@@ -3310,6 +3661,9 @@ static int tls_new_handshake ( struct tls_connection *tls,
 			/* Leave remaining fragment unconsumed */
 			break;
 		}
+
+		/* Record pre-handshake state of server negotiation */
+		pending = is_pending ( &tls->server.negotiation );
 
 		/* Identify handshake type */
 		switch ( handshake->type ) {
@@ -3340,6 +3694,9 @@ static int tls_new_handshake ( struct tls_connection *tls,
 		case TLS_FINISHED:
 			handler = tls_new_finished;
 			break;
+		case TLS_KEY_UPDATE:
+			handler = tls_new_key_update;
+			break;
 		default:
 			DBGC ( tls, "TLS %p ignoring handshake type %d\n",
 			       tls, handshake->type );
@@ -3351,11 +3708,23 @@ static int tls_new_handshake ( struct tls_connection *tls,
 		if ( handler && ( ( rc = handler ( tls, &cursor ) ) != 0 ) )
 			return rc;
 
-		/* Add to handshake digest (except for Hello Requests,
-		 * which are explicitly excluded).
+		/* Add to transcript digest if this handshake
+		 * contributed to the server negotiation (i.e. if
+		 * negotiation was pending before the handshake was
+		 * handled).
+		 *
+		 * Exclude Hello Request handshakes (which are defined
+		 * to be explicitly excluded from the transcript even
+		 * if encountered mid-negotiation).
+		 *
+		 * Always add Certificate Request handshakes (which
+		 * may be used for post-handshake authentication after
+		 * both ends have completed negotiation).
 		 */
-		if ( handshake->type != TLS_HELLO_REQUEST )
+		if ( ( pending && ( handshake->type != TLS_HELLO_REQUEST ) ) ||
+		     ( handshake->type == TLS_CERTIFICATE_REQUEST ) ) {
 			tls_add_handshake ( tls, handshake, len );
+		}
 
 		/* Move to next handshake record */
 		iob_pull ( iobuf, len );
@@ -3672,10 +4041,6 @@ static int tls_send_record ( struct tls_connection *tls, unsigned int type,
 	/* Record plaintext pointer and length */
 	plaintext = iobuf->data;
 	len = iob_len ( iobuf );
-
-	/* Add to handshake digest if applicable */
-	if ( type == TLS_TYPE_HANDSHAKE )
-		tls_add_handshake ( tls, plaintext, len );
 
 	/* Start constructing ciphertext at start of reserved space */
 	iob_push ( iobuf, tls_iob_reserved ( tls, len ) );
@@ -4588,6 +4953,14 @@ static void tls_tx_step ( struct tls_connection *tls ) {
 			goto err;
 		}
 		tls->tx.pending &= ~TLS_TX_FINISHED;
+	} else if ( tls->tx.pending & TLS_TX_KEY_UPDATE ) {
+		/* Send Key Update */
+		if ( ( rc = tls_send_key_update ( tls ) ) != 0 ) {
+			DBGC ( tls, "TLS %p could not send Key Update: %s\n",
+			       tls, strerror ( rc ) );
+			goto err;
+		}
+		tls->tx.pending &= ~TLS_TX_KEY_UPDATE;
 	}
 
 	/* Reschedule process if pending transmissions remain,
@@ -4650,6 +5023,7 @@ int add_tls ( struct interface *xfer, const char *name,
 	tls->legacy_version = TLS_LEGACY_VERSION_MAX;
 	tls->suite = &tls_cipher_suite_null;
 	tls->group = table_start ( TLS_NAMED_GROUPS );
+	tls->started = currticks();
 	channel_init ( &tls->channel, &tls_channel_ops );
 	tls_clear_digest ( tls );
 	tls->tx.cipherspec.suite = &tls_cipher_suite_null;

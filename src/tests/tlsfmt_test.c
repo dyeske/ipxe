@@ -441,6 +441,8 @@ static void tlsfmt_test_exec ( void ) {
 	/* Check validity of all mappings */
 	map_ok ( tls_certificate );
 	map_ok ( tls_certificate_entry );
+	map_ok ( tls_certificate_request_old );
+	map_ok ( tls_certificate_request_new );
 	map_ok ( tls_client_hello );
 	map_ok ( tls_client_key_exchange_dhe );
 	map_ok ( tls_client_key_exchange_ecdhe );
@@ -452,9 +454,14 @@ static void tlsfmt_test_exec ( void ) {
 	map_ok ( tls_key_share_entry );
 	map_ok ( tls_key_share_hello_retry_request );
 	map_ok ( tls_key_share_server_hello );
+	map_ok ( tls_key_update );
 	map_ok ( tls_max_fragment_length );
 	map_ok ( tls_named_group_list );
 	map_ok ( tls_new_session_ticket );
+	map_ok ( tls_offered_psks );
+	map_ok ( tls_pre_shared_key_extension );
+	map_ok ( tls_psk_binder_entry );
+	map_ok ( tls_psk_identity );
 	map_ok ( tls_psk_key_exchange_modes );
 	map_ok ( tls_renegotiation_info );
 	map_ok ( tls_server_hello );

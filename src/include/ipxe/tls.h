@@ -98,6 +98,7 @@ union tls_server_random {
 #define TLS_CERTIFICATE_VERIFY 15
 #define TLS_CLIENT_KEY_EXCHANGE 16
 #define TLS_FINISHED 20
+#define TLS_KEY_UPDATE 24
 
 /* TLS alert levels */
 #define TLS_ALERT_WARNING 1
@@ -153,6 +154,10 @@ union tls_server_random {
 #define TLS_RSA_PSS_PSS_SHA384_ALGORITHM 0x080a
 #define TLS_RSA_PSS_PSS_SHA512_ALGORITHM 0x080b
 
+/* TLS key updates */
+#define TLS_KEY_UPDATE_NOT_REQUESTED 0
+#define TLS_KEY_UPDATE_REQUESTED 1
+
 /* TLS server name extension */
 #define TLS_SERVER_NAME 0
 #define TLS_SERVER_NAME_HOST_NAME 0
@@ -185,6 +190,9 @@ union tls_server_random {
 /* TLS session ticket extension */
 #define TLS_SESSION_TICKET 35
 
+/* TLS pre-shared key extension */
+#define TLS_PSK 41
+
 /* TLS supported versions extension */
 #define TLS_SUPPORTED_VERSIONS 43
 
@@ -192,7 +200,12 @@ union tls_server_random {
 #define TLS_COOKIE 44
 
 /* TLS pre-shared key modes extension */
-#define TLS_PSK_MODES 45
+#define TLS_PSK_MODE 45
+#define TLS_PSK_MODE_KE 0
+#define TLS_PSK_MODE_DHE_KE 1
+
+/* TLS post-handshake authentication */
+#define TLS_POST_HANDSHAKE_AUTH 49
 
 /* TLS key share extension */
 #define TLS_KEY_SHARE 51
@@ -222,6 +235,7 @@ enum tls_tx_pending {
 	TLS_TX_CERTIFICATE_VERIFY = 0x0008,
 	TLS_TX_CHANGE_CIPHER = 0x0010,
 	TLS_TX_FINISHED = 0x0020,
+	TLS_TX_KEY_UPDATE = 0x0040,
 };
 
 /** TLS key exchange parameters */
@@ -360,6 +374,8 @@ struct tls_signature_hash_algorithm {
 	struct pubkey_algorithm *pubkey;
 	/** Required certificate OID-identified algorithm, if any */
 	struct asn1_algorithm *algorithm;
+	/** Required certificate OID-identifier parameter, if any */
+	struct asn1_algorithm *parameter;
 	/** Numeric code (in network-endian order) */
 	uint16_t code;
 };
@@ -407,6 +423,10 @@ struct tls_session {
 	struct tls_session_id id;
 	/** Session ticket */
 	struct tls_cursor ticket;
+	/** Cretion time (in ticks) */
+	unsigned long created;
+	/** Age addend */
+	uint32_t age;
 
 	/** List of connections */
 	struct list_head conn;
@@ -456,6 +476,10 @@ struct tls_client {
 	struct private_key *key;
 	/** Certificate chain (if any) */
 	struct x509_chain *chain;
+	/** Certificate request context */
+	struct tls_cursor context;
+	/** Requested signature and hash algorithms */
+	struct tls_cursor sigs;
 	/** Security negotiation pending operation */
 	struct pending_operation negotiation;
 };
@@ -487,6 +511,10 @@ struct tls_connection {
 	struct tls_session_id new_id;
 	/** New session ticket (if any) */
 	struct tls_cursor new_ticket;
+	/** New session nonce (if any) */
+	struct tls_cursor new_nonce;
+	/** New session age addend */
+	uint32_t new_age;
 
 	/** Plaintext stream */
 	struct interface plainstream;
@@ -509,6 +537,8 @@ struct tls_connection {
 	struct tls_verify_data verify;
 	/** Cookie */
 	struct tls_cursor cookie;
+	/** Start time (in ticks) */
+	unsigned long started;
 
 	/** Secure channel */
 	struct secure_channel channel;

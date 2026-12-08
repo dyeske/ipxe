@@ -40,8 +40,10 @@ FILE_SECBOOT ( PERMITTED );
 #include <ipxe/fault.h>
 #include <ipxe/profile.h>
 #include <ipxe/settings.h>
+#include <ipxe/errortab.h>
 #include <ipxe/pccrr.h>
 #include <ipxe/pccrd.h>
+#include <ipxe/peerdist.h>
 #include <ipxe/peerdisc.h>
 
 /** @file
@@ -49,6 +51,20 @@ FILE_SECBOOT ( PERMITTED );
  * Peer Content Caching and Retrieval (PeerDist) protocol peer discovery
  *
  */
+
+/* Disambiguate the various error causes */
+#define EEXIST_DUPLICATE __einfo_error ( EINFO_EEXIST_DUPLICATE )
+#define EINFO_EEXIST_DUPLICATE						\
+	__einfo_uniqify ( EINFO_EEXIST, 0x01, "Duplicate peer" )
+#define EPIPE_IGNORED __einfo_error ( EINFO_EPIPE_IGNORED )
+#define EINFO_EPIPE_IGNORED						\
+	__einfo_uniqify ( EINFO_EPIPE, 0x01, "Ignored or late reply" )
+
+/** Human-readable error messages */
+struct errortab peerdisc_errors[] __errortab = {
+	__einfo_errortab ( EINFO_EEXIST_DUPLICATE ),
+	__einfo_errortab ( EINFO_EPIPE_IGNORED ),
+};
 
 /** List of discovery segments */
 static LIST_HEAD ( peerdisc_segments );
@@ -147,6 +163,7 @@ static struct peerdisc_segment * peerdisc_find ( const char *id );
 static int peerdisc_discovered ( struct peerdisc_segment *segment,
 				 struct peerdisc_socket *socket,
 				 struct peerdist_retrieval *retrieval,
+				 struct error_statistics *stats,
 				 const char *location );
 
 /******************************************************************************
@@ -181,29 +198,6 @@ peerdisc_timestamp ( void ) {
 	} else {
 		return 0;
 	}
-}
-
-/**
- * Report peer discovery statistics
- *
- * @v intf		Interface
- * @v peer		Selected peer (or NULL)
- * @v peers		List of available peers
- */
-void peerdisc_stat ( struct interface *intf, struct peerdisc_peer *peer,
-		     struct list_head *peers ) {
-	struct interface *dest;
-	peerdisc_stat_TYPE ( void * ) *op =
-		intf_get_dest_op ( intf, peerdisc_stat, &dest );
-	void *object = intf_object ( dest );
-
-	if ( op ) {
-		op ( object, peer, peers );
-	} else {
-		/* Default is to do nothing */
-	}
-
-	intf_put ( dest );
 }
 
 /******************************************************************************
@@ -244,10 +238,11 @@ static int peerdisc_socket_open ( void ) {
 /**
  * Attempt to transmit PeerDist discovery requests on all sockets
  *
- * @v uuid		Message UUID string
+ * @v msgid		Base message ID
  * @v id		Segment identifier string
  */
-static void peerdisc_socket_tx ( const char *uuid, const char *id ) {
+static void peerdisc_socket_tx ( const union peerdisc_message_id *msgid,
+				 const char *id ) {
 	struct peerdisc_socket *socket;
 	struct net_device *netdev;
 	struct xfer_metadata meta;
@@ -255,19 +250,17 @@ static void peerdisc_socket_tx ( const char *uuid, const char *id ) {
 		struct sockaddr sa;
 		struct sockaddr_tcpip st;
 	} address;
+	union uuid uuid;
 	char *request;
 	size_t len;
 	int rc;
 
-	/* Construct discovery request */
-	request = peerdist_discovery_request ( uuid, id );
-	if ( ! request )
-		goto err_request;
-	len = strlen ( request );
-
 	/* Initialise data transfer metadata */
 	memset ( &meta, 0, sizeof ( meta ) );
 	meta.dest = &address.sa;
+
+	/* Initialise message ID */
+	memcpy ( &uuid, &msgid->uuid, sizeof ( uuid ) );
 
 	/* Send message on each socket */
 	for_each_table_entry ( socket, PEERDISC_SOCKETS ) {
@@ -275,6 +268,16 @@ static void peerdisc_socket_tx ( const char *uuid, const char *id ) {
 		/* Initialise socket address */
 		memcpy ( &address.sa, &socket->address.sa,
 			 sizeof ( address.sa ) );
+
+		/* Use unique message ID per address family */
+		uuid.canonical.e[5]++;
+
+		/* Construct discovery request */
+		request = peerdist_discovery_request ( uuid_ntoa ( &uuid ),
+						       id );
+		if ( ! request )
+			break;
+		len = strlen ( request );
 
 		/* Send message on each open network device */
 		for_each_netdev ( netdev ) {
@@ -295,15 +298,15 @@ static void peerdisc_socket_tx ( const char *uuid, const char *id ) {
 				DBGC ( socket, "PEERDISC %s could not transmit "
 				       "via %s: %s\n", socket->name,
 				       netdev->name, strerror ( rc ) );
+				record_stat ( &socket->stats, rc );
 				/* Contine to try other net devices/sockets */
 				continue;
 			}
 		}
-	}
 
-	free ( request );
- err_request:
-	return;
+		/* Free discovery request */
+		free ( request );
+	}
 }
 
 /**
@@ -333,6 +336,7 @@ static int peerdisc_socket_rx ( struct peerdisc_socket *socket,
 		DBGC ( socket, "PEERDISC %s could not parse reply: %s\n",
 		       socket->name, strerror ( rc ) );
 		DBGC_HDA ( socket, 0, iobuf->data, iob_len ( iobuf ) );
+		record_stat ( &socket->stats, rc );
 		goto err;
 	}
 
@@ -352,8 +356,9 @@ static int peerdisc_socket_rx ( struct peerdisc_socket *socket,
 		/* Find corresponding segment */
 		segment = peerdisc_find ( id );
 		if ( ! segment ) {
-			DBGC ( socket, "PEERDISC %s ignoring reply for %s\n",
-			       socket->name, id );
+			DBGC2 ( socket, "PEERDISC %s ignoring reply for %s\n",
+				socket->name, id );
+			record_stat ( &socket->stats, -EPIPE_IGNORED );
 			continue;
 		}
 
@@ -363,7 +368,7 @@ static int peerdisc_socket_rx ( struct peerdisc_socket *socket,
 
 			/* Report discovered peer location */
 			peerdisc_discovered ( segment, socket, &peerdist_post,
-					      location );
+					      &peerstats.disc, location );
 		}
 	}
 
@@ -475,12 +480,14 @@ static struct peerdisc_segment * peerdisc_find ( const char *id ) {
  * @v segment		PeerDist discovery segment
  * @v socket		PeerDist discovery socket (or NULL)
  * @v retrieval		PeerDist retrieval protocol
+ * @v stats		PeerDist statistics
  * @v location		Peer location
  * @ret rc		Return status code
  */
 static int peerdisc_discovered ( struct peerdisc_segment *segment,
 				 struct peerdisc_socket *socket,
 				 struct peerdist_retrieval *retrieval,
+				 struct error_statistics *stats,
 				 const char *location ) {
 	unsigned long now = peerdisc_timestamp();
 	struct peerdisc_peer *peer;
@@ -500,22 +507,27 @@ static int peerdisc_discovered ( struct peerdisc_segment *segment,
 
 	/* Ignore duplicate peers */
 	list_for_each_entry ( peer, &segment->peers, list ) {
-		if ( strcmp ( peer->location, location ) == 0 ) {
-			DBGC2 ( segment, "PEERDISC %p duplicate %s\n",
-				segment, location );
-			return 0;
-		}
+		if ( strcmp ( peer->location, location ) != 0 )
+			continue;
+		DBGC2 ( segment, "PEERDISC %p duplicate %s\n",
+			segment, location );
+		if ( socket && ( socket == peer->socket ) )
+			record_stat ( &socket->stats, -EEXIST_DUPLICATE );
+		return 0;
 	}
 	if ( socket ) {
 		DBGC2 ( segment, "PEERDISC %p discovered %s\n",
 			segment, location );
+		record_stat ( &socket->stats, 0 );
 	}
 
 	/* Allocate and initialise structure */
 	peer = zalloc ( sizeof ( *peer ) + strlen ( location ) + 1 /* NUL */ );
 	if ( ! peer )
 		return -ENOMEM;
+	peer->socket = socket;
 	peer->retrieval = retrieval;
+	peer->stats = stats;
 	strcpy ( peer->location, location );
 
 	/* Add to end of list of peers */
@@ -566,11 +578,18 @@ static void peerdisc_expired ( struct retry_timer *timer, int over __unused ) {
 	/* Attempt to transmit discovery requests */
 	DBGC2 ( segment, "PEERDISC %p discovering %s\n",
 		segment, segment->id );
-	peerdisc_socket_tx ( segment->uuid, segment->id );
+	peerdisc_socket_tx ( &segment->msgid, segment->id );
 
 	/* Schedule next discovery attempt, if applicable */
 	if ( timer->count < PEERDISC_REPEAT_COUNT )
 		peerdisc_schedule ( segment, PEERDISC_REPEAT_TIMEOUT );
+
+	/* Update statistics */
+	if ( timer->count > 1 ) {
+		peerstats.rediscoveries++;
+	} else {
+		peerstats.discoveries++;
+	}
 }
 
 /**
@@ -582,49 +601,37 @@ static void peerdisc_expired ( struct retry_timer *timer, int over __unused ) {
 static struct peerdisc_segment * peerdisc_create ( const char *id ) {
 	struct peerdisc_segment *segment;
 	struct peerdisc_socket *socket;
-	union {
-		union uuid uuid;
-		uint32_t dword[ sizeof ( union uuid ) / sizeof ( uint32_t ) ];
-	} random_uuid;
-	size_t uuid_len;
 	size_t id_len;
-	const char *uuid;
-	char *uuid_copy;
 	char *id_copy;
 	unsigned int i;
 	int rc;
 
-	/* Generate a random message UUID.  This does not require high
-	 * quality randomness.
-	 */
-	for ( i = 0 ; i < ( sizeof ( random_uuid.dword ) /
-			    sizeof ( random_uuid.dword[0] ) ) ; i++ )
-		random_uuid.dword[i] = random();
-	uuid = uuid_ntoa ( &random_uuid.uuid );
-
-	/* Calculate string lengths */
-	id_len = ( strlen ( id ) + 1 /* NUL */ );
-	uuid_len = ( strlen ( uuid ) + 1 /* NUL */ );
-
 	/* Allocate and initialise structure */
-	segment = zalloc ( sizeof ( *segment ) + id_len + uuid_len );
+	id_len = ( strlen ( id ) + 1 /* NUL */ );
+	segment = zalloc ( sizeof ( *segment ) + id_len );
 	if ( ! segment )
 		goto err_alloc;
 	id_copy = ( ( ( void * ) segment ) + sizeof ( *segment ) );
 	memcpy ( id_copy, id, id_len );
-	uuid_copy = ( ( ( void * ) id_copy ) + id_len );
-	memcpy ( uuid_copy, uuid, uuid_len );
 	ref_init ( &segment->refcnt, peerdisc_free );
 	segment->id = id_copy;
-	segment->uuid = uuid_copy;
 	segment->started = peerdisc_timestamp();
 	INIT_LIST_HEAD ( &segment->peers );
 	INIT_LIST_HEAD ( &segment->clients );
 	timer_init ( &segment->timer, peerdisc_expired, &segment->refcnt );
 
+	/* Generate a random message UUID.  This does not require high
+	 * quality randomness.
+	 */
+	for ( i = 0 ; i < ( sizeof ( segment->msgid.dword ) /
+			    sizeof ( segment->msgid.dword[0] ) ) ; i++ )
+		segment->msgid.dword[i] = random();
+
 	/* Add local cache directory, if any */
-	if ( peerpath )
-		peerdisc_discovered ( segment, NULL, &peerdist_get, peerpath );
+	if ( peerpath ) {
+		peerdisc_discovered ( segment, NULL, &peerdist_get,
+				      &peerstats.path, peerpath );
+	}
 
 	/* Add hosted cache server or initiate discovery */
 	if ( peerhost ) {
@@ -632,6 +639,7 @@ static struct peerdisc_segment * peerdisc_create ( const char *id ) {
 		/* Add hosted cache server to list of peers */
 		if ( ( rc = peerdisc_discovered ( segment, NULL,
 						  &peerdist_post,
+						  &peerstats.host,
 						  peerhost ) ) != 0 ) {
 			goto err_peerhost;
 		}
@@ -656,6 +664,7 @@ static struct peerdisc_segment * peerdisc_create ( const char *id ) {
 			if ( socket->recent ) {
 				peerdisc_discovered ( segment, NULL,
 						      &peerdist_post,
+						      &peerstats.prev,
 						      socket->recent );
 			}
 		}
@@ -680,6 +689,23 @@ static struct peerdisc_segment * peerdisc_create ( const char *id ) {
  * @v segment		PeerDist discovery segment
  */
 static void peerdisc_destroy ( struct peerdisc_segment *segment ) {
+	struct peerdisc_socket *socket;
+	struct peerdisc_peer *peer;
+	unsigned int count;
+
+	/* Update statistics */
+	for_each_table_entry ( socket, PEERDISC_SOCKETS ) {
+		count = 0;
+		list_for_each_entry ( peer, &segment->peers, list ) {
+			if ( peer->socket == socket )
+				count++;
+		}
+		if ( count > peerstats.peers ) {
+			DBGC ( socket, "PEERDISC %s discovered %d peers\n",
+			       socket->name, count );
+			peerstats.peers = count;
+		}
+	}
 
 	/* Sanity check */
 	assert ( list_empty ( &segment->clients ) );

@@ -77,6 +77,8 @@ static struct pci_device_id bnxt_nics[] = {
 	PCI_ROM( 0x14e4, 0x1751, "14e4-1751", "Broadcom BCM957504", 0 ),
 	PCI_ROM( 0x14e4, 0x1752, "14e4-1752", "Broadcom BCM957502", 0 ),
 	PCI_ROM( 0x14e4, 0x1760, "14e4-1760", "Broadcom BCM957608", 0 ),
+	PCI_ROM( 0x14e4, 0x1761, "14e4-1761", "Broadcom BCM957604", 0 ),
+	PCI_ROM( 0x14e4, 0x1762, "14e4-1762", "Broadcom BCM957602", 0 ),
 	PCI_ROM( 0x14e4, 0x1800, "14e4-1800", "Broadcom BCM957502 MF", 0 ),
 	PCI_ROM( 0x14e4, 0x1801, "14e4-1801", "Broadcom BCM957504 MF", 0 ),
 	PCI_ROM( 0x14e4, 0x1802, "14e4-1802", "Broadcom BCM957508 MF", 0 ),
@@ -153,7 +155,14 @@ static int bnxt_get_pci_info ( struct bnxt *bp )
 	/* Get Bar Address */
 	bp->bar0 = bnxt_pci_base ( bp->pdev, PCI_BASE_ADDRESS_0 );
 	bp->bar1 = bnxt_pci_base ( bp->pdev, PCI_BASE_ADDRESS_2 );
-	bp->bar2 = bnxt_pci_base ( bp->pdev, PCI_BASE_ADDRESS_4 );
+	bp->bar2 = NULL;
+
+	if ( ( ! bp->bar0 ) || ( ! bp->bar1 ) ) {
+		DBGP ( "- %s (  ): BAR ioremap failed (bar0 %p bar1 %p)\n",
+		       __func__, bp->bar0, bp->bar1 );
+		bnxt_down_pci ( bp );
+		return STATUS_FAILURE;
+	}
 
 	/* Virtual function */
 	bp->vf = bnxt_is_pci_vf ( bp->pdev );
@@ -262,10 +271,14 @@ static void bnxt_db_tx ( struct bnxt *bp, u32 idx )
 		writel ( TX_DOORBELL_KEY_TX | idx, ( bp->bar1 + 0 ) );
 }
 
-void bnxt_add_vlan ( struct io_buffer *iob, u16 vlan )
+u8 bnxt_add_vlan ( struct io_buffer *iob, u16 vlan )
 {
 	char *src = ( char * )iob->data;
 	u16 len = iob_len ( iob );
+
+	if ( ( len < MAC_HDR_SIZE ) ||
+	     ( iob_tailroom ( iob ) < VLAN_HDR_SIZE ) )
+		return 1;
 
 	memmove ( ( char * ) &src[MAC_HDR_SIZE + VLAN_HDR_SIZE],
 		  ( char * ) &src[MAC_HDR_SIZE],
@@ -274,10 +287,23 @@ void bnxt_add_vlan ( struct io_buffer *iob, u16 vlan )
 	* ( u16 * ) ( &src[MAC_HDR_SIZE] ) = BYTE_SWAP_S ( ETHERTYPE_VLAN );
 	* ( u16 * ) ( &src[MAC_HDR_SIZE + 2] ) = BYTE_SWAP_S ( vlan );
 	iob_put ( iob, VLAN_HDR_SIZE );
+	return 0;
 }
 
-static u16 bnxt_get_pkt_vlan ( char *src )
+static inline u16 bnxt_rx_dump_len ( struct io_buffer *iob, u16 rx_len )
 {
+	size_t avail = iob_len ( iob ) + iob_tailroom ( iob );
+
+	if ( ( size_t ) rx_len > avail )
+		return ( u16 ) avail;
+	return rx_len;
+}
+
+static u16 bnxt_get_pkt_vlan ( char *src, size_t len )
+{
+	if ( len < ( MAC_HDR_SIZE + 4 ) )
+		return 0;
+
 	if ( * ( ( u16 * ) &src[MAC_HDR_SIZE] ) == BYTE_SWAP_S ( ETHERTYPE_VLAN ) )
 		return BYTE_SWAP_S ( * ( ( u16 * ) &src[MAC_HDR_SIZE + 2] ) );
 	return 0;
@@ -320,7 +346,11 @@ static void bnxt_tx_complete ( struct net_device *dev, u16 hw_idx )
 	struct bnxt *bp = dev->priv;
 	struct io_buffer *iob;
 
+	hw_idx &= ( bp->tx.ring_cnt - 1 );
 	iob = bp->tx.iob[hw_idx];
+	if ( !iob )
+		return;
+	bp->tx.iob[hw_idx] = NULL;
 	dbg_tx_done ( iob->data, iob_len ( iob ), hw_idx );
 	netdev_tx_complete ( dev, iob );
 	bp->tx.cons_id = NEXT_IDX ( hw_idx, bp->tx.ring_cnt );
@@ -382,20 +412,23 @@ int bnxt_post_rx_buffers ( struct bnxt *bp )
 {
 	u16 cons_id = ( bp->rx.cons_id % bp->rx.ring_cnt );
 	u16 iob_idx;
+	u16 attempts = 0;
 
-	while ( bp->rx.iob_cnt < bp->rx.buf_cnt ) {
+	while ( ( bp->rx.iob_cnt < bp->rx.buf_cnt ) &&
+		( attempts < bp->rx.ring_cnt ) ) {
+		attempts++;
 		iob_idx = ( cons_id % bp->rx.buf_cnt );
 		if ( !bp->rx.iob[iob_idx] ) {
 			if ( bnxt_alloc_rx_iob ( bp, cons_id, iob_idx ) < 0 ) {
 				dbg_alloc_rx_iob_fail ( iob_idx, cons_id );
 				break;
 			}
+			bp->rx.iob_cnt++;
 		}
 		cons_id = NEXT_IDX ( cons_id, bp->rx.ring_cnt );
 		/* If the ring has wrapped, flip the epoch bit */
 		if ( iob_idx > cons_id )
 		        bp->rx.epoch ^= 1;
-		bp->rx.iob_cnt++;
 	}
 
 	if ( cons_id != bp->rx.cons_id ) {
@@ -418,6 +451,15 @@ u8 bnxt_rx_drop ( struct bnxt *bp, struct io_buffer *iob,
 	u16 err_flags;
 	u8  ignore_chksum_err = 0;
 	int i;
+
+	if ( ( rx_len > MAX_ETHERNET_PACKET_BUFFER_SIZE ) ||
+	     ( ( size_t ) rx_len > iob_tailroom ( iob ) ) ||
+	     ( rx_len < MAC_HDR_SIZE ) ) {
+		DBGP ( "- %s (  ): bad rx len %d, dropping\n",
+		       __func__, rx_len );
+		bp->rx.drop_len++;
+		return 3;
+	}
 
 	if ( ( rx_cmp_v3->flags_type & RX_PKT_V3_CMPL_TYPE_MASK ) ==
 	     RX_PKT_V3_CMPL_TYPE_RX_L2_V3 ) {
@@ -474,7 +516,7 @@ void bnxt_rx_process ( struct net_device *dev, struct bnxt *bp,
 	dump_rx_bd ( rx_cmp, rx_cmp_hi, desc_idx );
 	assert ( iob );
 	drop = bnxt_rx_drop ( bp, iob, rx_cmp, rx_cmp_hi, rx_cmp->len );
-	dbg_rxp ( iob->data, rx_cmp->len, drop );
+	dbg_rxp ( iob->data, bnxt_rx_dump_len ( iob, rx_cmp->len ), drop );
 	if ( drop )
 		netdev_rx_err ( dev, iob, -EINVAL );
 	else
@@ -482,7 +524,10 @@ void bnxt_rx_process ( struct net_device *dev, struct bnxt *bp,
 
 	bp->rx.cnt++;
 	bp->rx.iob[desc_idx] = NULL;
-	bp->rx.iob_cnt--;
+
+	if ( bp->rx.iob_cnt )
+		bp->rx.iob_cnt--;
+
 	bnxt_post_rx_buffers ( bp );
 	bnxt_adv_cq_index ( bp, 2 ); /* Rx completion is 2 entries. */
 	dbg_rx_stat ( bp );
@@ -680,6 +725,11 @@ static void short_hwrm_cmd_req ( struct bnxt *bp, u16 len, u16 req_type )
 {
 	struct hwrm_short_input sreq;
 
+	if ( ( size_t ) len > ( size_t ) REQ_BUFFER_SIZE )
+		len = ( u16 ) REQ_BUFFER_SIZE;
+	if ( bp->hwrm_max_ext_req_len && ( len > bp->hwrm_max_ext_req_len ) )
+		len = bp->hwrm_max_ext_req_len;
+
 	memset ( &sreq, 0, sizeof ( struct hwrm_short_input ) );
 	sreq.req_type  = req_type;
 	sreq.signature = SHORT_REQ_SIGNATURE_SHORT_CMD;
@@ -748,11 +798,20 @@ static int bnxt_hwrm_ver_get ( struct bnxt *bp )
 	bp->hwrm_spec_code = resp->hwrm_intf_maj_8b << 16 |
 			     resp->hwrm_intf_min_8b << 8 |
 			     resp->hwrm_intf_upd_8b;
+
 	bp->hwrm_cmd_timeout = ( u32 ) resp->def_req_timeout;
 	if ( !bp->hwrm_cmd_timeout )
 		bp->hwrm_cmd_timeout = ( u32 ) HWRM_CMD_DEFAULT_TIMEOUT;
-	if ( resp->hwrm_intf_maj_8b >= 1 )
-		bp->hwrm_max_req_len = resp->max_req_win_len;
+	if ( bp->hwrm_cmd_timeout > ( u32 ) HWRM_CMD_MAX_TIMEOUT )
+		bp->hwrm_cmd_timeout = ( u32 ) HWRM_CMD_MAX_TIMEOUT;
+	if ( resp->hwrm_intf_maj_8b >= 1 ) {
+		if ( ( resp->max_req_win_len >= HWRM_MAX_REQ_LEN_MIN ) &&
+		     ( resp->max_req_win_len <= HWRM_MAX_REQ_LEN ) )
+			bp->hwrm_max_req_len = resp->max_req_win_len;
+		else
+			DBGP ( "- %s (  ): ignoring max_req_win_len %d\n",
+			       __func__, ( int ) resp->max_req_win_len );
+	}
 	bp->chip_id = resp->chip_rev << 24 | resp->chip_metal << 16 |
 		      resp->chip_bond_id << 8 | resp->chip_platform_type;
 	bp->chip_num = resp->chip_num;
@@ -767,7 +826,9 @@ static int bnxt_hwrm_ver_get ( struct bnxt *bp )
 		FLAG_SET ( bp->flags, BNXT_FLAG_IS_CHIP_P5 );
 		FLAG_SET ( bp->flags, BNXT_FLAG_IS_CHIP_P5_PLUS );
 	}
-	if ( bp->chip_num == CHIP_NUM_57608 ) {
+	if ( ( bp->chip_num == CHIP_NUM_57608 ) ||
+	     ( bp->chip_num == CHIP_NUM_57604 ) ||
+	     ( bp->chip_num == CHIP_NUM_57602 ) ) {
 		FLAG_SET ( bp->flags, BNXT_FLAG_IS_CHIP_P7 );
 		FLAG_SET ( bp->flags, BNXT_FLAG_IS_CHIP_P5_PLUS );
 	}
@@ -1034,6 +1095,7 @@ static int bnxt_hwrm_error_recovery_req ( struct bnxt *bp )
 	struct hwrm_error_recovery_qcfg_output *resp;
 	int rc = 0;
 	u8 i = 0;
+	u8 reg_array_cnt;
 	u16 cmd_len = ( u16 ) sizeof ( struct hwrm_error_recovery_qcfg_input );
 
 	DBGP ( "%s\n", __func__ );
@@ -1056,10 +1118,26 @@ static int bnxt_hwrm_error_recovery_req ( struct bnxt *bp )
 
 	bp->er.flags = resp->flags;
 	bp->er.drv_poll_freq        = resp->driver_polling_freq;
+	if ( bp->er.drv_poll_freq < ER_MIN_POLL_FREQ )
+		bp->er.drv_poll_freq = ER_MIN_POLL_FREQ;
+	if ( bp->er.drv_poll_freq > ER_MAX_POLL_FREQ )
+		bp->er.drv_poll_freq = ER_MAX_POLL_FREQ;
+
 	bp->er.master_wait_period   = resp->master_wait_period;
+	if ( bp->er.master_wait_period > ER_MAX_WAIT_PERIOD_DSECS )
+		bp->er.master_wait_period = ER_MAX_WAIT_PERIOD_DSECS;
+
 	bp->er.normal_wait_period   = resp->normal_wait_period;
+	if ( bp->er.normal_wait_period > ER_MAX_WAIT_PERIOD_DSECS )
+		bp->er.normal_wait_period = ER_MAX_WAIT_PERIOD_DSECS;
+
 	bp->er.master_wait_post_rst = resp->master_wait_post_reset;
+	if ( bp->er.master_wait_post_rst > ER_MAX_WAIT_PERIOD_DSECS )
+		bp->er.master_wait_post_rst = ER_MAX_WAIT_PERIOD_DSECS;
+
 	bp->er.max_bailout_post_rst = resp->max_bailout_time;
+	if ( bp->er.max_bailout_post_rst > ER_MAX_BAILOUT_POST_RST )
+		bp->er.max_bailout_post_rst = ER_MAX_BAILOUT_POST_RST;
 
 	bp->er.fw_status_reg        = resp->fw_health_status_reg;
 	bp->er.fw_hb_reg            = resp->fw_heartbeat_reg;
@@ -1068,7 +1146,10 @@ static int bnxt_hwrm_error_recovery_req ( struct bnxt *bp )
 	bp->er.rst_inprg_reg        = resp->reset_inprogress_reg;
 
 	bp->er.rst_inprg_reg_mask   = resp->reset_inprogress_reg_mask;
-	bp->er.reg_array_cnt        = resp->reg_array_cnt;
+	reg_array_cnt = resp->reg_array_cnt;
+	if ( reg_array_cnt > ARRAY_SIZE ( bp->er.rst_reg ) )
+		reg_array_cnt = ARRAY_SIZE ( bp->er.rst_reg );
+	bp->er.reg_array_cnt        = reg_array_cnt;
 
 	DBGP ( "flags               = 0x%x\n", resp->flags );
 	DBGP ( "driver_polling_freq = 0x%x\n", resp->driver_polling_freq );
@@ -1078,7 +1159,7 @@ static int bnxt_hwrm_error_recovery_req ( struct bnxt *bp )
 	DBGP ( "bailout_post_reset  = 0x%x\n", resp->max_bailout_time );
 	DBGP ( "reg_array_cnt       = %x\n", resp->reg_array_cnt );
 
-	for ( i = 0; i < resp->reg_array_cnt; i++ ) {
+	for ( i = 0; i < reg_array_cnt; i++ ) {
 		bp->er.rst_reg[i]         = resp->reset_reg[i];
 		bp->er.rst_reg_val[i]     = resp->reset_reg_val[i];
 		bp->er.delay_after_rst[i] = resp->delay_after_reset[i];
@@ -2216,14 +2297,16 @@ static void bnxt_tx_adjust_pkt ( struct bnxt *bp, struct io_buffer *iob )
 {
 	u16 prev_len = iob_len ( iob );
 
-	bp->vlan_tx = bnxt_get_pkt_vlan ( ( char * )iob->data );
-	if ( !bp->vlan_tx && bp->vlan_id )
-		bnxt_add_vlan ( iob, bp->vlan_id );
+	bp->vlan_tx = bnxt_get_pkt_vlan ( ( char * )iob->data, prev_len );
+	if ( !bp->vlan_tx && bp->vlan_id ) {
+		if ( bnxt_add_vlan ( iob, bp->vlan_id ) ) {
+			DBGP ( "- %s (  ): no room for VLAN tag, "
+			       "sending untagged\n", __func__ );
+			bp->tx.vlan_skip++;
+		}
+	}
 
 	dbg_tx_vlan ( bp, ( char * )iob->data, prev_len, iob_len ( iob ) );
-	if ( iob_len ( iob ) != prev_len )
-		prev_len = iob_len ( iob );
-
 }
 
 static int bnxt_tx ( struct net_device *dev, struct io_buffer *iob )
@@ -2374,8 +2457,12 @@ void bnxt_rst_er_registers ( struct bnxt *bp )
 {
 	u32 delay_time = 0;
 	u8 i;
+	u8 reg_array_cnt = bp->er.reg_array_cnt;
 
-	for ( i = 0; i < bp->er.reg_array_cnt; i++ ) {
+	if ( reg_array_cnt > ARRAY_SIZE ( bp->er.rst_reg ) )
+		reg_array_cnt = ARRAY_SIZE ( bp->er.rst_reg );
+
+	for ( i = 0; i < reg_array_cnt; i++ ) {
 		bnxt_rst_reg_val ( bp, bp->er.rst_reg[i], bp->er.rst_reg_val[i] );
 
 		delay_time = bp->er.delay_after_rst[i];
@@ -2390,7 +2477,7 @@ void bnxt_er_task ( struct bnxt* bp, u8 hb_task )
 {
 	u32 present_hb_cnt;
 	unsigned short pci_command, new_command;
-	u8 i;
+	u32 i;
 
 	DBGP ( "%s(hb_task: %d)\n", __func__, hb_task );
 	if ( bp->er.er_rst_on ) {
@@ -2531,6 +2618,9 @@ void bnxt_process_reset_notify_event ( struct bnxt *bp,
 		if ( bp->er.rst_min_dsecs == 0 )
 			bp->er.rst_min_dsecs = ER_DFLT_FW_RST_MIN_DSECS;
 
+		if ( bp->er.rst_min_dsecs > ER_MAX_RST_MIN_DSECS )
+			bp->er.rst_min_dsecs = ER_MAX_RST_MIN_DSECS;
+
 		if ( bp->er.rst_max_dsecs == 0 )
 			bp->er.rst_max_dsecs =  ER_DFLT_FW_RST_MAX_DSECS;
 
@@ -2592,9 +2682,10 @@ static void bnxt_service_cq ( struct net_device *dev )
 	u16 old_cid = bp->cq.cons_id;
 	int done = SERVICE_NEXT_CQ_BD;
 	u32 cq_type;
+	u32 poll_cnt = BNXT_POLL_CNT;
 	struct hwrm_async_event_cmpl *evt;
 
-	while ( done == SERVICE_NEXT_CQ_BD ) {
+	while ( ( done == SERVICE_NEXT_CQ_BD ) && ( poll_cnt-- ) ) {
 		cmp = ( struct cmpl_base * ) BD_NOW ( CQ_DMA_ADDR ( bp ),
 						      bp->cq.cons_id,
 						      sizeof ( struct cmpl_base ) );
@@ -2668,13 +2759,14 @@ static void bnxt_service_nq ( struct net_device *dev )
 	struct nq_base *nqp;
 	u16 old_cid = bp->nq.cons_id;
 	int done = SERVICE_NEXT_NQ_BD;
+	u32 poll_cnt = BNXT_POLL_CNT;
 	u32 nq_type;
 	struct hwrm_async_event_cmpl *evt;
 
 	if ( ! ( FLAG_TEST ( bp->flags, BNXT_FLAG_IS_CHIP_P5_PLUS ) ) )
 		return;
 
-	while ( done == SERVICE_NEXT_NQ_BD ) {
+	while ( ( done == SERVICE_NEXT_NQ_BD ) && ( poll_cnt-- ) ) {
 		nqp = ( struct nq_base * ) BD_NOW ( NQ_DMA_ADDR ( bp ),
 						    bp->nq.cons_id,
 						    sizeof ( struct nq_base ) );
@@ -2829,7 +2921,11 @@ static int bnxt_init_one ( struct pci_device *pci )
 	adjust_pci_device ( pci );
 
 	/* Get PCI Information */
-	bnxt_get_pci_info ( bp );
+	if ( bnxt_get_pci_info ( bp ) != STATUS_SUCCESS ) {
+		DBGP ( "- %s (  ): bnxt_get_pci_info Failed\n", __func__ );
+		err = -EIO;
+		goto err_pci_info;
+	}
 
 	/* Allocate HWRM memory */
 	if ( ( err = bnxt_alloc_hwrm_mem ( bp ) ) != 0 )
@@ -2851,11 +2947,11 @@ static int bnxt_init_one ( struct pci_device *pci )
 
 	return 0;
 
-	unregister_netdev ( netdev );
 err_register_netdev:
 err_up_init:
 	bnxt_free_hwrm_mem ( bp );
 err_alloc_hwrm:
+err_pci_info:
 	bnxt_down_pci ( bp );
 	netdev_nullify ( netdev );
 	netdev_put ( netdev );

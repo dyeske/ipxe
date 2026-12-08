@@ -409,6 +409,29 @@ struct tls_certificate_entry {
 	struct tls_cursor next;
 };
 
+/** CertificateRequest descriptor (TLSv1.2) */
+struct tls_certificate_request_old {
+	/** Certificate types */
+	struct tls_cursor types;
+	/** Signature algorithms */
+	struct tls_cursor sigs;
+	/** Certificate authorities */
+	struct tls_cursor auths;
+};
+
+/** CertificateRequest descriptor (TLSv1.3) */
+struct tls_certificate_request_new {
+	/** Certificate request context */
+	struct tls_cursor context;
+	/** Extensions of interest */
+	struct {
+		/** All extensions */
+		struct tls_cursor all;
+		/** Signature algorithms extension */
+		struct tls_cursor sigs;
+	} ext;
+};
+
 /** ClientHello descriptor */
 struct tls_client_hello {
 	/** Fixed portion */
@@ -440,6 +463,8 @@ struct tls_client_hello {
 		struct tls_cursor keys;
 		/** Server name indication extension */
 		struct tls_cursor names;
+		/** Post-handshake authentication extension */
+		struct tls_cursor postauth;
 		/** Preshared key modes extension */
 		struct tls_cursor pskmodes;
 		/** Record size limit extension */
@@ -452,6 +477,11 @@ struct tls_client_hello {
 		struct tls_cursor supvers;
 		/** Session ticket extension */
 		struct tls_cursor ticket;
+		/** Preshared keys extension
+		 *
+		 * This must be the last extension in the list.
+		 */
+		struct tls_cursor psks;
 	} ext;
 };
 
@@ -550,6 +580,12 @@ union tls_key_share_server {
 	union tls_ptr_len desc[0];
 };
 
+/** KeyUpdate descriptor */
+struct tls_key_update {
+	/** Update requested */
+	uint8_t *requested;
+};
+
 /** MaxFragmentLength descriptor */
 struct tls_max_fragment_length {
 	/** Maximum fragment length */
@@ -577,6 +613,34 @@ struct tls_new_session_ticket {
 		/** All extensions */
 		struct tls_cursor all;
 	} ext;
+};
+
+/** OfferedPsks descriptor */
+struct tls_offered_psks {
+	/** Identity list */
+	struct tls_cursor identities;
+	/** Binder list */
+	struct tls_cursor binders;
+};
+
+/** PreSharedKeyExtension descriptor (in ServerHello) */
+struct tls_pre_shared_key_extension {
+	/** Selected identity */
+	uint16_t __attribute__ (( aligned ( 1 ) )) *selected;
+};
+
+/** PskBinderEntry descriptor */
+struct tls_psk_binder_entry {
+	/** Binder value */
+	struct tls_cursor binder;
+};
+
+/** PskIdentity descriptor */
+struct tls_psk_identity {
+	/** Identity */
+	struct tls_cursor identity;
+	/** Obfuscated age */
+	uint32_t __attribute__ (( aligned ( 1 ) )) *age;
 };
 
 /** PskKeyExchangeModes descriptor */
@@ -623,6 +687,8 @@ struct tls_server_hello {
 		struct tls_cursor key;
 		/** Cookie extension */
 		struct tls_cursor cookie;
+		/** Preshared key extension */
+		struct tls_cursor psk;
 	} ext;
 };
 
@@ -783,6 +849,8 @@ extern int tls_size_map ( const uint8_t *map, unsigned int version,
 
 extern TLS_DESCR_MAPPING ( tls_certificate );
 extern TLS_DESCR_MAPPING ( tls_certificate_entry );
+extern TLS_DESCR_MAPPING ( tls_certificate_request_old );
+extern TLS_DESCR_MAPPING ( tls_certificate_request_new );
 extern TLS_DESCR_MAPPING ( tls_client_hello );
 extern TLS_DESCR_MAPPING ( tls_client_key_exchange_dhe );
 extern TLS_DESCR_MAPPING ( tls_client_key_exchange_ecdhe );
@@ -794,9 +862,14 @@ extern TLS_DESCR_MAPPING ( tls_key_share_client_hello );
 extern TLS_DESCR_MAPPING ( tls_key_share_entry );
 extern TLS_DESCR_MAPPING ( tls_key_share_hello_retry_request );
 extern TLS_DESCR_MAPPING ( tls_key_share_server_hello );
+extern TLS_DESCR_MAPPING ( tls_key_update );
 extern TLS_DESCR_MAPPING ( tls_max_fragment_length );
 extern TLS_DESCR_MAPPING ( tls_named_group_list );
 extern TLS_DESCR_MAPPING ( tls_new_session_ticket );
+extern TLS_DESCR_MAPPING ( tls_offered_psks );
+extern TLS_DESCR_MAPPING ( tls_pre_shared_key_extension );
+extern TLS_DESCR_MAPPING ( tls_psk_binder_entry );
+extern TLS_DESCR_MAPPING ( tls_psk_identity );
 extern TLS_DESCR_MAPPING ( tls_psk_key_exchange_modes );
 extern TLS_DESCR_MAPPING ( tls_renegotiation_info );
 extern TLS_DESCR_MAPPING ( tls_server_hello );
